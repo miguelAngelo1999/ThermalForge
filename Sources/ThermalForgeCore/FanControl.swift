@@ -135,10 +135,26 @@ public final class FanControl {
 
     // MARK: - Unlock
 
+    /// Returns true if all fans are already in manual mode — unlock can be skipped.
+    private func fansAlreadyUnlocked(count: Int) -> Bool {
+        for i in 0..<count {
+            let modeKey = SMCFanKey.key(modeKeyTemplate, fan: i)
+            let result = smc.readKey(modeKey)
+            if !result.success || result.bytes.isEmpty || result.bytes[0] != 1 {
+                return false
+            }
+        }
+        return true
+    }
+
     /// Unlock fans for manual control.
+    /// Skips the unlock sequence entirely if fans are already in manual mode.
     /// On M1-M4: writes Ftst=1, then polls until mode write succeeds.
     /// On M5+: Ftst doesn't exist, attempts direct mode write.
     private func unlockFans(count: Int) throws {
+        // Fast path: already unlocked — avoids Ftst + 0.5s sleep + poll loop
+        if fansAlreadyUnlocked(count: count) { return }
+
         if hasFtst {
             // M1-M4 path: Ftst unlock suppresses thermalmonitord
             guard smc.writeKey(SMCFanKey.forceTest, bytes: [1]) else {
@@ -171,8 +187,16 @@ public final class FanControl {
         }
     }
 
-    /// Unlock a single fan for manual control
+    /// Unlock a single fan for manual control. Skips if already in manual mode.
     private func unlockSingleFan(_ index: Int) throws {
+        let modeKey = SMCFanKey.key(modeKeyTemplate, fan: index)
+
+        // Skip expensive unlock if already manual
+        let modeResult = smc.readKey(modeKey)
+        if modeResult.success && !modeResult.bytes.isEmpty && modeResult.bytes[0] == 1 {
+            return
+        }
+
         if hasFtst {
             guard smc.writeKey(SMCFanKey.forceTest, bytes: [1]) else {
                 throw ThermalForgeError.unlockFailed(
@@ -182,7 +206,6 @@ public final class FanControl {
             Thread.sleep(forTimeInterval: 0.5)
         }
 
-        let modeKey = SMCFanKey.key(modeKeyTemplate, fan: index)
         let deadline = Date().addingTimeInterval(10.0)
 
         while Date() < deadline {
@@ -207,6 +230,10 @@ public final class FanControl {
         for i in 0..<count {
             let info = try fanInfo(i)
             let maxRPM = info.maxRPM > 0 ? info.maxRPM : 7826
+
+            // Re-assert manual mode immediately before the target write (M5 race fix)
+            let modeKey = SMCFanKey.key(modeKeyTemplate, fan: i)
+            _ = smc.writeKey(modeKey, bytes: [1])
 
             let targetKey = SMCFanKey.key(SMCFanKey.target, fan: i)
             guard smc.writeKey(targetKey, bytes: floatToSMCBytes(maxRPM)) else {
@@ -238,6 +265,10 @@ public final class FanControl {
             try unlockSingleFan(index)
         }
 
+        // Re-assert manual mode immediately before target write (M5 thermalmonitord race fix)
+        let modeKey = SMCFanKey.key(modeKeyTemplate, fan: index)
+        _ = smc.writeKey(modeKey, bytes: [1])
+
         let targetKey = SMCFanKey.key(SMCFanKey.target, fan: index)
         guard smc.writeKey(targetKey, bytes: floatToSMCBytes(rpm)) else {
             throw ThermalForgeError.writeFailed(targetKey)
@@ -245,31 +276,52 @@ public final class FanControl {
         log("Set fan \(index) to \(Int(rpm)) RPM")
     }
 
-    /// Set all fans to a specific RPM
+    /// Set all fans to a specific RPM, clamping per fan to each fan's hardware limits
+    /// (left and right fans on Apple Silicon MacBook Pros often have different RPM envelopes).
     public func setAllFans(rpm: Float) throws {
         let count = try fanCount()
+        guard count > 0 else { return }
 
-        // Validate against first fan's limits
-        let info = try fanInfo(0)
-        if info.minRPM > 0 && rpm < info.minRPM {
+        var infos: [FanInfo] = []
+        infos.reserveCapacity(count)
+        for i in 0..<count {
+            infos.append(try fanInfo(i))
+        }
+
+        // Validate against the machine's overall valid RPM envelope
+        if let overallMin = infos.map(\.minRPM).filter({ $0 > 0 }).min(), rpm < overallMin {
+            let overallMax = infos.map(\.maxRPM).filter({ $0 > 0 }).max() ?? overallMin
             throw ThermalForgeError.rpmOutOfRange(
-                requested: rpm, min: info.minRPM, max: info.maxRPM
+                requested: rpm, min: overallMin, max: overallMax
             )
         }
-        if info.maxRPM > 0 && rpm > info.maxRPM {
+        if let overallMax = infos.map(\.maxRPM).filter({ $0 > 0 }).max(), rpm > overallMax {
+            let overallMin = infos.map(\.minRPM).filter({ $0 > 0 }).min() ?? 0
             throw ThermalForgeError.rpmOutOfRange(
-                requested: rpm, min: info.minRPM, max: info.maxRPM
+                requested: rpm, min: overallMin, max: overallMax
             )
         }
 
         try unlockFans(count: count)
 
         for i in 0..<count {
+            let info = infos[i]
+            var clampedRPM = rpm
+            if info.minRPM > 0 { clampedRPM = max(clampedRPM, info.minRPM) }
+            if info.maxRPM > 0 { clampedRPM = min(clampedRPM, info.maxRPM) }
+
+            // Re-assert manual mode immediately before each target write.
+            // On M5 (no Ftst), thermalmonitord races to reset the mode key back
+            // to auto between ticks. Writing mode=1 and the target RPM back-to-back
+            // minimises the window for thermalmonitord to win the race.
+            let modeKey = SMCFanKey.key(modeKeyTemplate, fan: i)
+            _ = smc.writeKey(modeKey, bytes: [1])
+
             let targetKey = SMCFanKey.key(SMCFanKey.target, fan: i)
-            guard smc.writeKey(targetKey, bytes: floatToSMCBytes(rpm)) else {
+            guard smc.writeKey(targetKey, bytes: floatToSMCBytes(clampedRPM)) else {
                 throw ThermalForgeError.writeFailed(targetKey)
             }
-            log("Set fan \(i) to \(Int(rpm)) RPM")
+            log("Set fan \(i) to \(Int(clampedRPM)) RPM")
         }
     }
 

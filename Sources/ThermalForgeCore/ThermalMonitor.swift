@@ -39,18 +39,55 @@ public final class ThermalMonitor {
     public private(set) var state: MonitorState = .idle
     public private(set) var latestStatus: ThermalStatus?
 
+    /// When true, applies the Extra Cool curve modifier to every profile (PR #15).
+    /// Silent/alwaysOn profiles are unaffected. Thread-safe across MainActor and monitor queue.
+    private var _extraCoolEnabled: Bool = false
+    private let extraCoolLock = NSLock()
+    public var extraCoolEnabled: Bool {
+        get {
+            extraCoolLock.lock()
+            defer { extraCoolLock.unlock() }
+            return _extraCoolEnabled
+        }
+        set {
+            extraCoolLock.lock()
+            let changed = (_extraCoolEnabled != newValue)
+            _extraCoolEnabled = newValue
+            extraCoolLock.unlock()
+            if changed {
+                TFLogger.shared.profile("Extra Cool: \(newValue ? "on" : "off")")
+            }
+        }
+    }
+
     // MARK: - Tick Timing
 
-    /// Thermal tick interval in seconds. Fan control runs at this rate.
-    private let tickInterval: Float
+    /// Actual tick interval in seconds — set by start(interval:) and updated when
+    /// adaptive cadence changes it.
+    private var tickInterval: Float = 0.1
+
+    /// Adaptive cadence intervals:
+    ///   ramping  = 0.25s  — fans actively moving, need responsiveness
+    ///   steady   = 1.0s   — fans running at stable speed, check less often
+    ///   idle     = 2.0s   — fans off and temp below start threshold
+    ///   silent   = 5.0s   — hands-off profile, just monitoring
+    private static let cadenceRamping: TimeInterval = 0.25
+    private static let cadenceSteady:  TimeInterval = 1.0
+    private static let cadenceIdle:    TimeInterval = 2.0
+    private static let cadenceSilent:  TimeInterval = 5.0
+
+    /// Minimum time (seconds) fans stay on once started before automatic shutoff,
+    /// preventing bearing-wearing rapid start/stop cycles from transient dips.
+    private static let minFanOnDurationSec: TimeInterval = 15.0
+
+    private var currentCadence: TimeInterval = cadenceIdle
 
     /// Monitor cadence: process capture + anomaly detection every N thermal ticks.
-    /// At 100ms thermal tick, 20 × 0.1s = 2 seconds.
-    private static let monitorCadence = 20
+    /// Value is dynamic — recomputed from tickInterval so it always represents ~2s.
+    private var monitorCadence: Int { max(1, Int((2.0 / Double(tickInterval)).rounded())) }
 
-    /// UI update cadence: onUpdate fires every N thermal ticks.
-    /// At 100ms thermal tick, 5 × 0.1s = 500ms — smooth UI without excessive redraws.
-    private static let uiUpdateCadence = 5
+    /// UI update cadence: onUpdate fires every N ticks, targeting ~500ms.
+    private var uiUpdateCadence: Int { max(1, Int((0.5 / Double(tickInterval)).rounded())) }
 
     private var tickCounter = 0
 
@@ -58,15 +95,32 @@ public final class ThermalMonitor {
 
     private var lastAppliedRPMPercent: Float = 0
     private var fansCurrentlyRunning = false
-    private var sustainedAboveCount = 0
+    private var fansStartedAt: TimeInterval?
 
-    // MARK: - Smart Profile State
+    /// Monotonic uptime when temperature first stayed above effective startTemp.
+    /// Wall-clock tracking is invariant to adaptive cadence switches.
+    private var sustainedAboveSince: TimeInterval?
+    private var sustainedTriggerLogged = false
 
-    private var tempHistory: [Float] = []
+    /// Monotonic uptime of the last ramp calculation. Ramp steps are derived
+    /// from real elapsed time, invariant to adaptive cadence and NTP clock adjustments.
+    private var lastRampUptime: TimeInterval?
+
+    // MARK: - Signal Processing & Predictive Control
+
+    /// Continuous-time asymmetric RC low-pass filter (cadence-invariant).
+    /// Filters single-tick die micro-spikes; hard 95°C safety still uses raw peak temp.
+    private var thermalFilter = ThermalEMAFilter(riseTau: 3.0, fallTau: 6.0)
+
+    /// Monotonic-time OLS linear regression slope + feed-forward lead predictor.
+    private var trendEstimator = TemperatureTrendEstimator(windowSeconds: 10.0)
+
+    /// Real per-process delta CPU% sampler (libproc).
+    private let processSampler = ProcessCPUSampler()
 
     // MARK: - Anomaly Detection
 
-    /// Tracks temps over 30 seconds (15 readings at 2s monitor cadence)
+    /// Tracks raw temps over 30 seconds
     private var anomalyHistory: [Float] = []
     private var isCalibrating = false
 
@@ -98,22 +152,55 @@ public final class ThermalMonitor {
     public init(fanControl: FanControl, profile: FanProfile = .silent) {
         self.fanControl = fanControl
         self.activeProfile = profile
-        self.tickInterval = 0.1
     }
 
     // MARK: - Lifecycle
 
     public func start(interval: TimeInterval = 0.1) {
         stop()
-
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: interval)
-        timer.setEventHandler { [weak self] in
-            self?.tick()
-        }
-        timer.resume()
-        self.timer = timer
+        // Boot at the initial cadence; tick() reschedules adaptively
+        let bootCadence = activeProfile.curve.handsOff
+            ? Self.cadenceSilent : Self.cadenceIdle
+        scheduleTimer(interval: bootCadence, fireImmediately: true)
     }
+
+    private func scheduleTimer(interval: TimeInterval, fireImmediately: Bool = false) {
+        timer?.cancel()
+        currentCadence = interval
+        tickInterval = Float(interval)
+
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        let deadline: DispatchTime = fireImmediately ? .now() : .now() + interval
+        t.schedule(deadline: deadline, repeating: interval)
+        t.setEventHandler { [weak self] in self?.tick() }
+        t.resume()
+        self.timer = t
+    }
+
+    /// Recalculate the appropriate cadence and reschedule if it changed.
+    private func updateCadence() {
+        let desired: TimeInterval
+        if state == .safetyOverride {
+            desired = Self.cadenceSteady
+        } else if activeProfile.curve.handsOff {
+            desired = Self.cadenceSilent
+        } else if fansCurrentlyRunning && abs(lastAppliedRPMPercent - previousAppliedRPMPercent) > 0.005 {
+            desired = Self.cadenceRamping  // fans actively moving
+        } else if fansCurrentlyRunning {
+            desired = Self.cadenceSteady   // fans on, holding speed
+        } else {
+            desired = Self.cadenceIdle     // fans off
+        }
+
+        if desired != currentCadence {
+            // Schedule after `desired` (not .now()) so cadence switches never double-tick
+            scheduleTimer(interval: desired, fireImmediately: false)
+            tickCounter = 0  // reset so cadence-derived cadences stay consistent
+        }
+    }
+
+    /// Previous RPM % — used by updateCadence to detect active ramping
+    private var previousAppliedRPMPercent: Float = 0
 
     public func stop() {
         timer?.cancel()
@@ -125,13 +212,17 @@ public final class ThermalMonitor {
         queue.async { [self] in
             activeProfile = profile
             lastAppliedRPMPercent = 0
+            previousAppliedRPMPercent = 0
             fansCurrentlyRunning = false
-            sustainedAboveCount = 0
+            fansStartedAt = nil
+            sustainedAboveSince = nil
+            sustainedTriggerLogged = false
             tickCounter = 0
+            lastRampUptime = nil
 
             if profile.id == "smart" {
-                // Reset Smart state and reload calibration data
-                tempHistory.removeAll()
+                // Reset Smart trend state and reload calibration data
+                trendEstimator.reset()
                 let loaded = CalibrationData.load()
                 if let error = loaded?.validationError {
                     TFLogger.shared.error("Calibration data rejected on reload: \(error)")
@@ -142,7 +233,20 @@ public final class ThermalMonitor {
             }
 
             state = .idle
+
+            // Immediately reschedule timer when running so switching out of 5s Silent responds right away
+            if timer != nil {
+                let desired: TimeInterval = profile.curve.handsOff
+                    ? Self.cadenceSilent
+                    : (profile.curve.alwaysOn ? Self.cadenceRamping : Self.cadenceIdle)
+                scheduleTimer(interval: desired, fireImmediately: true)
+            }
         }
+    }
+
+    /// Effective curve with Extra Cool applied when enabled.
+    private func effectiveCurve() -> FanProfile.Curve {
+        extraCoolEnabled ? activeProfile.curve.extraCool() : activeProfile.curve
     }
 
     // MARK: - Polling
@@ -150,62 +254,126 @@ public final class ThermalMonitor {
     private func tick() {
         guard let status = try? fanControl.status() else { return }
         latestStatus = status
+        let now = ProcessInfo.processInfo.systemUptime
 
         // Extract peak temperatures
         // CPU: aggregate keys (M5) + per-core keys (M1-M4)
         let cpuTemp = peakTemp(status, prefixes: ["TC", "Tp"])
         // GPU: ioft keys (M5) + flt keys (M1-M4)
         let gpuTemp = peakTemp(status, prefixes: ["TG", "Tg"])
-        let maxTemp = max(cpuTemp, gpuTemp)
+        let rawMaxTemp = max(cpuTemp, gpuTemp)
 
-        // Monitor cadence: process capture + anomaly detection (every 2 seconds)
-        if tickCounter % Self.monitorCadence == 0 {
-            monitorTick(status: status, maxTemp: maxTemp)
+        // Update continuous-time thermal low-pass filter & OLS trend estimator
+        let filteredTemp = thermalFilter.update(raw: rawMaxTemp, at: now)
+        trendEstimator.add(temp: filteredTemp, at: now)
+
+        // Monitor cadence: process capture + anomaly detection (~every 2s)
+        if tickCounter % monitorCadence == 0 {
+            monitorTick(status: status, maxTemp: rawMaxTemp)
+
+            // Continuous temp/fan/mode data point for plotting
+            let fan0 = status.fans.first
+            let fanRPM  = fan0?.actualRPM ?? 0
+            let fanMode = fan0?.mode ?? "?"
+            let profileName = activeProfile.name
+            TFLogger.shared.metric(
+                String(format: "cpu=%.1f gpu=%.1f fan=%d mode=%@ profile=%@",
+                       cpuTemp, gpuTemp, fanRPM, fanMode, profileName)
+            )
         }
 
-        // Safety override: any sensor > 95°C
-        if maxTemp >= FanProfile.safetyTempThreshold {
+        // Safety override ALWAYS evaluates on RAW unfiltered temperature (zero lag)
+        if rawMaxTemp >= FanProfile.safetyTempThreshold {
             if state != .safetyOverride {
                 applyCommand(.setMax)
                 state = .safetyOverride
                 fansCurrentlyRunning = true
                 lastAppliedRPMPercent = 1.0
-                TFLogger.shared.safety("Override triggered: \(String(format: "%.1f", maxTemp))°C — fans maxed")
+                if fansStartedAt == nil { fansStartedAt = now }
+                lastRampUptime = nil
+                TFLogger.shared.safety("Override triggered: \(String(format: "%.1f", rawMaxTemp))°C — fans maxed")
             }
-            if tickCounter % Self.uiUpdateCadence == 0 {
+            if tickCounter % uiUpdateCadence == 0 {
                 onUpdate?(status, activeProfile, state)
             }
+            previousAppliedRPMPercent = lastAppliedRPMPercent
+            updateCadence()
             tickCounter += 1
             return
         }
 
-        // Clear safety override with hysteresis
-        if state == .safetyOverride
-            && maxTemp < FanProfile.safetyTempThreshold - FanProfile.hysteresisDegrees
-        {
-            state = .idle
+        let curve = effectiveCurve()
+
+        // Clear safety override with hysteresis.
+        // Require BOTH raw and filtered temperature below the clear threshold so a single
+        // noisy dip cannot clear an active override prematurely.
+        // For hands-off profiles (Silent), use a wider 15°C clear band (80°C) and return
+        // control to Apple auto. For active profiles, hand off smoothly from 100% into the
+        // profile's ramp-down governor instead of dropping to auto and re-triggering.
+        let overrideClearThreshold: Float = curve.handsOff
+            ? FanProfile.safetyTempThreshold - 15  // 80°C for Silent
+            : FanProfile.safetyTempThreshold - FanProfile.hysteresisDegrees  // 90°C for others
+
+        if state == .safetyOverride {
+            if rawMaxTemp < overrideClearThreshold && filteredTemp < overrideClearThreshold {
+                if curve.handsOff {
+                    applyCommand(.resetAuto)
+                    fansCurrentlyRunning = false
+                    fansStartedAt = nil
+                    lastAppliedRPMPercent = 0
+                    sustainedAboveSince = nil
+                    sustainedTriggerLogged = false
+                    lastRampUptime = nil
+                    state = .idle
+                    TFLogger.shared.safety("Override cleared: \(String(format: "%.1f", rawMaxTemp))°C — fans returned to auto")
+                } else {
+                    fansCurrentlyRunning = true
+                    if fansStartedAt == nil { fansStartedAt = now }
+                    lastAppliedRPMPercent = 1.0
+                    lastRampUptime = now
+                    state = .active(profileName: activeProfile.name)
+                    TFLogger.shared.safety("Override cleared: \(String(format: "%.1f", rawMaxTemp))°C — handing off smoothly to \(activeProfile.name)")
+                }
+            } else {
+                // Still inside the safety override hysteresis band: hold max speed
+                if tickCounter % uiUpdateCadence == 0 {
+                    onUpdate?(status, activeProfile, state)
+                }
+                previousAppliedRPMPercent = lastAppliedRPMPercent
+                updateCadence()
+                tickCounter += 1
+                return
+            }
         }
 
-        // Sustained trigger: track consecutive ticks above start threshold.
-        // Per-profile duration — converted to tick count at runtime.
-        let startThreshold = activeProfile.curve.startTemp
-        if maxTemp >= startThreshold {
-            sustainedAboveCount += 1
+        // Wall-clock sustained trigger against the EFFECTIVE start/stop thresholds.
+        // Requiring filteredTemp >= startTemp AND rawMaxTemp >= stopTemp filters single-tick
+        // die micro-spikes that immediately drop back to idle.
+        if filteredTemp >= curve.startTemp && rawMaxTemp >= curve.stopTemp {
+            if sustainedAboveSince == nil {
+                sustainedAboveSince = now
+                sustainedTriggerLogged = false
+            }
         } else {
-            sustainedAboveCount = 0
+            sustainedAboveSince = nil
+            sustainedTriggerLogged = false
         }
 
-        // Profile-specific logic
+        // Profile-specific logic (operates on filtered temperature for smooth acoustics)
         if activeProfile.id == "smart" {
-            tickSmart(status: status, peakTemp: maxTemp)
+            tickSmart(status: status, filteredTemp: filteredTemp, rawTemp: rawMaxTemp, curve: curve, now: now)
         } else {
-            tickCurve(status: status, peakTemp: maxTemp)
+            tickCurve(status: status, filteredTemp: filteredTemp, rawTemp: rawMaxTemp, curve: curve, now: now)
         }
 
-        // UI update at slower cadence (every 500ms)
-        if tickCounter % Self.uiUpdateCadence == 0 {
+        // UI update at ~500ms cadence
+        if tickCounter % uiUpdateCadence == 0 {
             onUpdate?(status, activeProfile, state)
         }
+
+        // Adapt polling cadence to current activity
+        previousAppliedRPMPercent = lastAppliedRPMPercent
+        updateCadence()
 
         tickCounter += 1
     }
@@ -276,104 +444,101 @@ public final class ThermalMonitor {
 
     // MARK: - Smart Profile
 
-    /// Target temperature ceiling — keep below this to avoid any throttling
-    private static let smartCeiling: Float = 85.0
-    /// Smart starts earlier than other profiles to get ahead of rising temps
-    private static let smartFloor: Float = 53.0
+    private func tickSmart(
+        status: ThermalStatus,
+        filteredTemp: Float,
+        rawTemp: Float,
+        curve: FanProfile.Curve,
+        now: TimeInterval
+    ) {
+        let ceiling  = curve.ceilingTemp
+        let floor    = curve.startTemp
+        let stopTemp = curve.stopTemp
 
-    /// All profiles share the same off threshold — 50°C matches Apple's observed stop range
-    private static let smartStopTemp: Float = 50.0
+        let rawMax = status.fans.first.map { Float($0.maxRPM) } ?? 0
+        let rawMin = status.fans.first.map { Float($0.minRPM) } ?? 0
+        let maxRPM = rawMax > 0 ? rawMax : 7826
+        let minRPM = rawMin > 0 ? rawMin : 2317
+        let minPct = min(max(minRPM / maxRPM, 0.05), 1.0)
 
-    private func tickSmart(status: ThermalStatus, peakTemp: Float) {
-        // Sample temperature history at monitor cadence (2s) for stable rate-of-change
-        if tickCounter % Self.monitorCadence == 0 {
-            tempHistory.append(peakTemp)
-            if tempHistory.count > 4 { tempHistory.removeFirst() }
-        }
+        let slope = trendEstimator.slopePerSecond()
 
-        let maxRPM = status.fans.first.map { Float($0.maxRPM) } ?? 7826
-        let minRPM = status.fans.first.map { Float($0.minRPM) } ?? 2317
-        let minPct = minRPM / maxRPM
-
-        // Below stop threshold and fans running: turn off (with hysteresis)
-        if peakTemp < Self.smartStopTemp && fansCurrentlyRunning && rateOfChange() <= 0 {
-            applyCommand(.resetAuto)
-            lastAppliedRPMPercent = 0
-            fansCurrentlyRunning = false
-            state = .idle
-            TFLogger.shared.fan("Smart fans off: \(String(format: "%.1f", peakTemp))°C below \(Int(Self.smartStopTemp))°C")
-            return
+        // Below stop threshold and fans running: turn off once cooling & min on-time elapsed
+        if filteredTemp < stopTemp && fansCurrentlyRunning && slope <= 0 {
+            let runDuration = fansStartedAt.map { now - $0 } ?? Self.minFanOnDurationSec
+            if runDuration >= Self.minFanOnDurationSec {
+                applyCommand(.resetAuto)
+                lastAppliedRPMPercent = 0
+                fansCurrentlyRunning = false
+                fansStartedAt = nil
+                lastRampUptime = nil
+                state = .idle
+                TFLogger.shared.fan("Smart fans off: \(String(format: "%.1f", filteredTemp))°C below \(Int(stopTemp))°C")
+                return
+            }
         }
 
         // Below floor and fans not running: stay off
-        if peakTemp < Self.smartFloor && !fansCurrentlyRunning {
-            return
-        }
+        if filteredTemp < floor && !fansCurrentlyRunning { return }
 
-        // In hysteresis band (50-53°C): maintain current state
-        if peakTemp >= Self.smartStopTemp && peakTemp < Self.smartFloor && !fansCurrentlyRunning {
-            return
-        }
-
-        // Sustained trigger: per-profile duration
-        let sustainedTicksNeeded = Int(activeProfile.curve.sustainedTriggerSec / tickInterval)
-        if !fansCurrentlyRunning && sustainedAboveCount < sustainedTicksNeeded {
-            if sustainedAboveCount == 1 {
-                TFLogger.shared.fan("Sustained trigger: \(String(format: "%.1f", peakTemp))°C — waiting (\(sustainedAboveCount)/\(sustainedTicksNeeded)) [Smart]")
+        // Wall-clock sustained trigger (respects Extra Cool's shortened trigger duration)
+        let sustainedElapsed = sustainedAboveSince.map { now - $0 } ?? 0
+        if !fansCurrentlyRunning && sustainedElapsed < TimeInterval(curve.sustainedTriggerSec) {
+            if !sustainedTriggerLogged && sustainedAboveSince != nil {
+                sustainedTriggerLogged = true
+                TFLogger.shared.fan("Sustained trigger: \(String(format: "%.1f", filteredTemp))°C (raw \(String(format: "%.1f", rawTemp))°C) — waiting \(String(format: "%.1f", curve.sustainedTriggerSec))s [Smart]")
             }
             return
         }
 
-        let rate = rateOfChange()
+        // Feed-forward predictive lead temperature using OLS slope:
+        // Projects rising temps 5s ahead (capped at +12°C) so fans spin up before throttling.
+        let predictiveTemp = trendEstimator.predictiveTemp(
+            currentTemp: filteredTemp,
+            leadSeconds: 5.0,
+            maxLeadDegrees: 12.0
+        )
+
         var targetPct: Float
-
-        if let cal = calibration, let calPct = cal.fanPercentForTemp(peakTemp) {
-            // Calibrated: use machine-specific temp→fan lookup
+        let calQueryTemp = extraCoolEnabled ? predictiveTemp + 5.0 : predictiveTemp
+        if let cal = calibration, let calPct = cal.fanPercentForTemp(calQueryTemp) {
             targetPct = calPct
-
-            if rate > 0 {
-                // Rising: boost proportionally to rate and proximity to ceiling
-                let urgency = min(max((peakTemp - Self.smartFloor) / (Self.smartCeiling - Self.smartFloor), 0), 1)
-                targetPct = min(targetPct + rate * 0.15 * (1 + urgency), 1.0)
-            }
         } else {
-            // Uncalibrated: S-curve (matches profile curveShape)
-            let range = Self.smartCeiling - Self.smartFloor
-            let position = min(max((peakTemp - Self.smartFloor) / range, 0), 1)
+            let range = max(ceiling - floor, 1.0)
+            let position = min(max((predictiveTemp - floor) / range, 0), 1)
             targetPct = position * position * (3 - 2 * position)
-
-            if rate > 0 {
-                targetPct = min(targetPct + rate * 0.2, 1.0)
-            }
         }
 
-        if peakTemp > Self.smartCeiling {
-            targetPct = 1.0
-        }
+        if predictiveTemp >= ceiling { targetPct = 1.0 }
 
-        // Clamp to valid range, enforce minimum RPM
-        targetPct = min(max(targetPct, 0), 1.0)
-        if targetPct > 0 && targetPct < minPct {
-            targetPct = minPct
-        }
+        // Clamp to valid range, enforce minimum RPM while active
+        targetPct = min(max(targetPct, minPct), curve.maxRPMPercent)
 
-        // Ramp governors — per-profile rates, per-tick amounts
-        let rampUp = activeProfile.curve.rampUpPerSec * tickInterval
-        let rampDown = activeProfile.curve.rampDownPerSec * tickInterval
+        // Ramp governors — per-profile (and Extra Cool) rates, scaled by monotonic elapsed time
+        let elapsed = rampElapsedSeconds(now: now)
+        let rampUp = curve.rampUpPerSec * elapsed
+        let rampDown = curve.rampDownPerSec * elapsed
 
         if targetPct > lastAppliedRPMPercent {
             targetPct = min(targetPct, lastAppliedRPMPercent + rampUp)
         } else if targetPct < lastAppliedRPMPercent {
             targetPct = max(targetPct, lastAppliedRPMPercent - rampDown)
         }
+        targetPct = min(max(targetPct, minPct), curve.maxRPMPercent)
 
-        // Apply if changed meaningfully (threshold scaled for 100ms ticks)
-        if abs(targetPct - lastAppliedRPMPercent) > 0.002 {
-            let targetRPM = max(maxRPM * targetPct, minRPM)
-            applyCommand(.setRPM(targetRPM))
+        // Apply if changed meaningfully or on initial engagement
+        if !fansCurrentlyRunning || abs(targetPct - lastAppliedRPMPercent) > 0.002 {
+            if targetPct >= 0.999 {
+                applyCommand(.setMax)
+            } else {
+                let targetRPM = max(maxRPM * targetPct, minRPM)
+                applyCommand(.setRPM(targetRPM))
+            }
 
             if !fansCurrentlyRunning {
-                TFLogger.shared.fan("Smart fans on: \(Int(targetRPM)) RPM at \(String(format: "%.1f", peakTemp))°C")
+                fansStartedAt = now
+                let displayRPM = Int(max(maxRPM * targetPct, minRPM))
+                TFLogger.shared.fan("Smart fans on: \(displayRPM) RPM at \(String(format: "%.1f", filteredTemp))°C (pred \(String(format: "%.1f", predictiveTemp))°C)")
             }
 
             lastAppliedRPMPercent = targetPct
@@ -384,86 +549,149 @@ public final class ThermalMonitor {
         }
     }
 
-    /// Temperature rate of change in °C per second (smoothed over history).
-    /// History is sampled at monitor cadence (2s), so this covers ~8 seconds.
-    private func rateOfChange() -> Float {
-        guard tempHistory.count >= 2 else { return 0 }
-        let oldest = tempHistory.first!
-        let newest = tempHistory.last!
-        // tempHistory sampled at monitor cadence (2s intervals)
-        let seconds = Float(tempHistory.count - 1) * Float(Self.monitorCadence) * tickInterval
-        return (newest - oldest) / seconds
+    /// Monotonic seconds elapsed since the previous ramp calculation.
+    /// Clamped to [min(tickInterval, 0.25), 2.0] so wake gaps or initial engagement
+    /// never cause an abrupt single-step jump.
+    private func rampElapsedSeconds(now: TimeInterval) -> Float {
+        defer { lastRampUptime = now }
+        guard let last = lastRampUptime else {
+            return min(tickInterval, 0.5)
+        }
+        let delta = Float(max(now - last, 0))
+        return min(max(delta, 0.05), 2.0)
     }
 
     // MARK: - Curve-Based Profiles
 
-    private func tickCurve(status: ThermalStatus, peakTemp: Float) {
-        let curve = activeProfile.curve
-        let maxRPM = status.fans.first.map { Float($0.maxRPM) } ?? 7826
-        let minRPM = status.fans.first.map { Float($0.minRPM) } ?? 2317
+    private func tickCurve(
+        status: ThermalStatus,
+        filteredTemp: Float,
+        rawTemp: Float,
+        curve: FanProfile.Curve,
+        now: TimeInterval
+    ) {
+        let rawMax = status.fans.first.map { Float($0.maxRPM) } ?? 0
+        let rawMin = status.fans.first.map { Float($0.minRPM) } ?? 0
+        let maxRPM = rawMax > 0 ? rawMax : 7826
+        let minRPM = rawMin > 0 ? rawMin : 2317
+        let minPct = min(max(minRPM / maxRPM, 0.05), 1.0)
 
         // Hands-off profiles (Silent): don't control fans, just monitor
         if curve.handsOff {
             if fansCurrentlyRunning {
                 applyCommand(.resetAuto)
                 fansCurrentlyRunning = false
+                fansStartedAt = nil
                 lastAppliedRPMPercent = 0
+                lastRampUptime = nil
                 state = .idle
             }
             return
         }
 
-        // Get target from curve (now applies curve shape: easeIn, linear, easeOut, sCurve)
-        guard let rawTarget = curve.targetPercent(at: peakTemp, fansCurrentlyRunning: fansCurrentlyRunning) else {
+        // Get target from curve using filtered temperature (eliminates 1-tick micro-spike jitter)
+        let rawTargetOpt = curve.targetPercent(at: filteredTemp, fansCurrentlyRunning: fansCurrentlyRunning)
+
+        guard let rawTarget = rawTargetOpt else {
             // Curve says fans should be off
             if fansCurrentlyRunning {
-                applyCommand(.resetAuto)
-                fansCurrentlyRunning = false
-                lastAppliedRPMPercent = 0
-                state = .idle
-                TFLogger.shared.fan("Fans off: \(String(format: "%.1f", peakTemp))°C below \(Int(curve.stopTemp))°C [\(activeProfile.name)]")
+                let runDuration = fansStartedAt.map { now - $0 } ?? Self.minFanOnDurationSec
+                if runDuration >= Self.minFanOnDurationSec {
+                    applyCommand(.resetAuto)
+                    fansCurrentlyRunning = false
+                    fansStartedAt = nil
+                    lastAppliedRPMPercent = 0
+                    lastRampUptime = nil
+                    state = .idle
+                    TFLogger.shared.fan("Fans off: \(String(format: "%.1f", filteredTemp))°C below \(Int(curve.stopTemp))°C [\(activeProfile.name)]")
+                    return
+                }
+                // Bearing-protection anti-short-cycle latch: hold at minimum RPM until minFanOnDurationSec
+                applyCurveTarget(
+                    rawTarget: 0.001,
+                    curve: curve,
+                    minPct: minPct,
+                    minRPM: minRPM,
+                    maxRPM: maxRPM,
+                    filteredTemp: filteredTemp,
+                    now: now
+                )
             }
             return
         }
 
-        // Sustained trigger: per-profile duration.
-        // Converted to tick count at runtime based on tick interval.
-        let sustainedTicksNeeded = Int(curve.sustainedTriggerSec / tickInterval)
-        if !fansCurrentlyRunning && sustainedAboveCount < sustainedTicksNeeded {
-            if sustainedAboveCount == 1 {
-                TFLogger.shared.fan("Sustained trigger: \(String(format: "%.1f", peakTemp))°C — waiting (\(sustainedAboveCount)/\(sustainedTicksNeeded)) [\(activeProfile.name)]")
+        // Wall-clock sustained trigger (bypassed for alwaysOn profiles like Max Fans Now)
+        if !fansCurrentlyRunning && !curve.alwaysOn {
+            let sustainedElapsed = sustainedAboveSince.map { now - $0 } ?? 0
+            if sustainedElapsed < TimeInterval(curve.sustainedTriggerSec) {
+                if !sustainedTriggerLogged && sustainedAboveSince != nil {
+                    sustainedTriggerLogged = true
+                    TFLogger.shared.fan("Sustained trigger: \(String(format: "%.1f", filteredTemp))°C (raw \(String(format: "%.1f", rawTemp))°C) — waiting \(String(format: "%.1f", curve.sustainedTriggerSec))s [\(activeProfile.name)]")
+                }
+                return
             }
-            return
         }
 
+        applyCurveTarget(
+            rawTarget: rawTarget,
+            curve: curve,
+            minPct: minPct,
+            minRPM: minRPM,
+            maxRPM: maxRPM,
+            filteredTemp: filteredTemp,
+            now: now
+        )
+    }
+
+    private func applyCurveTarget(
+        rawTarget: Float,
+        curve: FanProfile.Curve,
+        minPct: Float,
+        minRPM: Float,
+        maxRPM: Float,
+        filteredTemp: Float,
+        now: TimeInterval
+    ) {
         // 0.001 signals "keep at minimum" (hysteresis band)
-        var targetPct = rawTarget <= 0.001 ? minRPM / maxRPM : rawTarget
+        var targetPct = rawTarget <= 0.001 ? minPct : rawTarget
 
         // Clamp to valid range
-        targetPct = min(max(targetPct, minRPM / maxRPM), curve.maxRPMPercent)
+        targetPct = min(max(targetPct, minPct), curve.maxRPMPercent)
 
-        // Ramp governors — per-profile rates, per-tick amounts
-        let rampUp = curve.rampUpPerSec * tickInterval
-        let rampDown = curve.rampDownPerSec * tickInterval
+        // Ramp governors — per-profile rates scaled by monotonic elapsed seconds
+        let elapsed = rampElapsedSeconds(now: now)
+        let rampUp = curve.rampUpPerSec * elapsed
+        let rampDown = curve.rampDownPerSec * elapsed
 
         if targetPct > lastAppliedRPMPercent {
-            if !curve.instantEngage {
+            if !curve.instantEngage && !curve.alwaysOn {
                 // Governed ramp-up
                 targetPct = min(targetPct, lastAppliedRPMPercent + rampUp)
             }
-            // instantEngage: skip governor, jump directly to target
+            // instantEngage / alwaysOn: skip governor, jump directly to target
         } else if targetPct < lastAppliedRPMPercent {
             // Ramp-down governor always applies (even for instantEngage profiles)
             targetPct = max(targetPct, lastAppliedRPMPercent - rampDown)
         }
 
-        // Apply if changed meaningfully (threshold scaled for 100ms ticks)
-        if abs(targetPct - lastAppliedRPMPercent) > 0.002 {
-            let targetRPM = max(maxRPM * targetPct, minRPM)
-            applyCommand(.setRPM(targetRPM))
+        // Clamp after ramp governors: never exceed 1.0, and allow smooth ramp-down
+        // from a higher speed (e.g. after safety override handoff) toward curve.maxRPMPercent.
+        let upperBound = max(curve.maxRPMPercent, min(lastAppliedRPMPercent, 1.0))
+        targetPct = min(max(targetPct, minPct), upperBound)
+
+        // Apply if changed meaningfully or on initial engagement
+        if !fansCurrentlyRunning || abs(targetPct - lastAppliedRPMPercent) > 0.002 {
+            if targetPct >= 0.999 {
+                applyCommand(.setMax)
+            } else {
+                let targetRPM = max(maxRPM * targetPct, minRPM)
+                applyCommand(.setRPM(targetRPM))
+            }
 
             if !fansCurrentlyRunning {
-                TFLogger.shared.fan("Fans on: \(Int(targetRPM)) RPM at \(String(format: "%.1f", peakTemp))°C [\(activeProfile.name)]")
+                fansStartedAt = now
+                let displayRPM = Int(max(maxRPM * targetPct, minRPM))
+                TFLogger.shared.fan("Fans on: \(displayRPM) RPM at \(String(format: "%.1f", filteredTemp))°C [\(activeProfile.name)]")
             }
 
             lastAppliedRPMPercent = targetPct
@@ -476,40 +704,11 @@ public final class ThermalMonitor {
 
     // MARK: - Process Capture
 
-    /// Capture top 5 processes by CPU for anomaly logging
+    /// Capture top 5 processes by real delta CPU% via libproc for anomaly logging.
     private func captureTopProcesses() -> String {
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
-        var size = 0
-        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return "unavailable" }
-
-        let count = size / MemoryLayout<kinfo_proc>.stride
-        var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
-        guard sysctl(&mib, 4, &procs, &size, nil, 0) == 0 else { return "unavailable" }
-
-        let actualCount = size / MemoryLayout<kinfo_proc>.stride
-        var results: [(name: String, cpu: Double)] = []
-
-        for i in 0..<actualCount {
-            let proc = procs[i]
-            let pid = proc.kp_proc.p_pid
-            guard pid > 0 else { continue }
-
-            let name = withUnsafePointer(to: proc.kp_proc.p_comm) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN)) {
-                    String(cString: $0)
-                }
-            }
-
-            guard !name.isEmpty, name != "kernel_task" else { continue }
-            let cpuPct = Double(proc.kp_proc.p_pctcpu) / 100.0
-            if cpuPct > 0.1 {
-                results.append((name, cpuPct))
-            }
-        }
-
-        let top5 = results.sorted { $0.cpu > $1.cpu }.prefix(5)
+        let top5 = processSampler.sampleTopProcesses(limit: 5, minPercent: 1.0)
         if top5.isEmpty { return "idle" }
-        return top5.map { "\($0.name)(\(String(format: "%.1f", $0.cpu))%)" }.joined(separator: ", ")
+        return top5.map { "\($0.name)(\(String(format: "%.1f", $0.cpuPercent))%)" }.joined(separator: ", ")
     }
 
     // MARK: - Helpers

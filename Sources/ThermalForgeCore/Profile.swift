@@ -96,6 +96,31 @@ public struct FanProfile: Codable, Identifiable, Equatable {
             self.instantEngage = instantEngage
         }
 
+        // MARK: - Extra Cool modifier (PR #15)
+
+        /// Returns a new Curve with the Extra Cool transform applied:
+        ///   - Fans engage sooner (lower start/stop/ceiling temps)
+        ///   - Max RPM ceiling raised +20%, clamped to 100%
+        ///   - Shorter sustained trigger (react faster to heat)
+        ///   - Ramp up 1.5× faster, ramp down 2× faster
+        ///   - Silent (handsOff) passes through unchanged
+        public func extraCool() -> Curve {
+            guard !handsOff && !alwaysOn else { return self }
+            return Curve(
+                stopTemp:            Swift.max(stopTemp - 5, 30),
+                startTemp:           Swift.max(startTemp - 5, 35),
+                ceilingTemp:         Swift.max(ceilingTemp - 5, 40),
+                maxRPMPercent:       Swift.min(maxRPMPercent + 0.20, 1.0),
+                handsOff:            false,
+                alwaysOn:            false,
+                curveShape:          curveShape,
+                rampUpPerSec:        Swift.min(rampUpPerSec * 1.5, 1.0),
+                rampDownPerSec:      Swift.min(rampDownPerSec * 2.0, 0.5),
+                sustainedTriggerSec: Swift.max(sustainedTriggerSec * 0.5, 1.0),
+                instantEngage:       instantEngage
+            )
+        }
+
         /// Calculate the target fan speed percentage (0.0–1.0) for a given temperature.
         /// Returns nil if fans should be off (Apple auto).
         /// Returns 0.001 as a signal to keep fans at minimum RPM (hysteresis band).
@@ -122,7 +147,7 @@ public struct FanProfile: Codable, Identifiable, Equatable {
                 if temp >= ceilingTemp { return maxRPMPercent }
 
                 // Instant engage profiles jump directly to max (no proportional curve up)
-                if instantEngage { return maxRPMPercent }
+                if instantEngage || ceilingTemp <= startTemp { return maxRPMPercent }
 
                 let position = (temp - startTemp) / (ceilingTemp - startTemp)
                 let shaped: Float
@@ -223,7 +248,20 @@ extension FanProfile {
                      sustainedTriggerSec: 6)
     )
 
-    public static let builtIn: [FanProfile] = [silent, balanced, performance, max]
+    /// Max Now: instant 100% regardless of temperature (alwaysOn).
+    /// Activated by the "Max Fans Now" button — not temperature-gated.
+    /// Distinct from the "Max" profile which only engages at 65°C.
+    public static let maxNow = FanProfile(
+        id: "maxnow",
+        name: "Max Fans Now",
+        curve: Curve(stopTemp: 0, startTemp: 0, ceilingTemp: 0,
+                     maxRPMPercent: 1.0, alwaysOn: true,
+                     rampUpPerSec: 1.0, rampDownPerSec: 0.025)
+    )
+
+    /// Issue #27: Smart is in builtIn so the picker shows the blue selection dot when active.
+    /// maxNow is excluded — it's a transient action, not a persistent profile choice.
+    public static let builtIn: [FanProfile] = [silent, balanced, performance, max, smart]
 }
 
 // MARK: - Persistence

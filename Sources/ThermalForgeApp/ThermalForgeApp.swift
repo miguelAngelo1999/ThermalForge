@@ -52,22 +52,48 @@ struct MenuBarLabel: View {
     let maxTemp: Float?
     var fahrenheit: Bool = false
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         HStack(spacing: 3) {
-            Image(systemName: iconName)
+            Group {
+                switch state {
+                case .safetyOverride:
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, .red)
+                case .active:
+                    if #available(macOS 15, *) {
+                        Image(systemName: "fan.fill")
+                            .symbolRenderingMode(.hierarchical)
+                            .symbolEffect(.rotate, options: .repeating.speed(fanSpinSpeed),
+                                          isActive: !reduceMotion)
+                    } else {
+                        Image(systemName: "fan.fill")
+                            .symbolRenderingMode(.hierarchical)
+                    }
+                case .idle:
+                    Image(systemName: "fan")
+                        .symbolRenderingMode(.hierarchical)
+                }
+            }
             if let tempC = maxTemp {
                 let display = fahrenheit ? tempC * 9 / 5 + 32 : tempC
                 Text("\(Int(display))°")
                     .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(labelTempColor(tempC))
             }
         }
     }
 
-    private var iconName: String {
-        switch state {
-        case .safetyOverride: return "exclamationmark.triangle.fill"
-        case .active: return "fan.fill"
-        case .idle: return "fan"
-        }
+    private var fanSpinSpeed: Double {
+        guard let temp = maxTemp else { return 1.0 }
+        return temp > 80 ? 2.5 : temp > 65 ? 1.5 : 1.0
+    }
+
+    private func labelTempColor(_ temp: Float) -> Color {
+        if temp >= 90 { return .red }
+        if temp >= 75 { return .orange }
+        return .primary
     }
 }

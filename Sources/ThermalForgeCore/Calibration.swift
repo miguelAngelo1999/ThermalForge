@@ -55,26 +55,13 @@ public struct CalibrationData: Codable {
     }
 
     /// Look up the fan speed needed to hold a given temperature.
-    /// Interpolates between measured points.
+    /// Uses Fritsch-Carlson monotone cubic Hermite (PCHIP) interpolation for
+    /// C¹ smooth acoustic transitions with zero overshoot between calibration points.
     public func fanPercentForTemp(_ temp: Float) -> Float? {
         guard measurements.count >= 2 else { return nil }
-        let sorted = measurements.sorted { $0.targetTemp < $1.targetTemp }
-
-        // Below lowest measured temp — use lowest fan speed
-        if temp <= sorted.first!.targetTemp { return sorted.first!.holdingRPMPercent }
-        // Above highest measured temp — use highest fan speed
-        if temp >= sorted.last!.targetTemp { return sorted.last!.holdingRPMPercent }
-
-        // Interpolate between bracketing measurements
-        for i in 0..<(sorted.count - 1) {
-            let low = sorted[i]
-            let high = sorted[i + 1]
-            if temp >= low.targetTemp && temp <= high.targetTemp {
-                let t = (temp - low.targetTemp) / (high.targetTemp - low.targetTemp)
-                return low.holdingRPMPercent + t * (high.holdingRPMPercent - low.holdingRPMPercent)
-            }
-        }
-        return sorted.last!.holdingRPMPercent
+        let points = measurements.map { (x: $0.targetTemp, y: $0.holdingRPMPercent) }
+        guard let spline = MonotoneCubicSpline(points: points) else { return nil }
+        return min(max(spline.evaluate(at: temp), 0), 1.0)
     }
 
     /// Validate that calibration data is physically consistent.
@@ -577,7 +564,9 @@ public final class CalibrationRunner {
 
         for i in 0..<(data.count - 1) {
             if temp >= data[i].equilTemp && temp <= data[i + 1].equilTemp {
-                let t = (temp - data[i].equilTemp) / (data[i + 1].equilTemp - data[i].equilTemp)
+                let span = data[i + 1].equilTemp - data[i].equilTemp
+                guard span > 1e-5 else { return max(data[i].fanPct, data[i + 1].fanPct) }
+                let t = (temp - data[i].equilTemp) / span
                 return data[i].fanPct + t * (data[i + 1].fanPct - data[i].fanPct)
             }
         }

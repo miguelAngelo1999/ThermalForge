@@ -57,14 +57,17 @@ struct ProfileTests {
         #expect(FanProfile.smart.curve.sustainedTriggerSec == 6)
     }
 
-    @Test("Four built-in profiles exist")
+    @Test("Five built-in profiles exist")
     func builtInCount() {
-        #expect(FanProfile.builtIn.count == 4)
+        // Smart is included in builtIn (Issue #27) so the picker shows the
+        // selection dot when it is active; maxNow is excluded (transient action).
+        #expect(FanProfile.builtIn.count == 5)
         let ids = FanProfile.builtIn.map(\.id)
         #expect(ids.contains("silent"))
         #expect(ids.contains("balanced"))
         #expect(ids.contains("performance"))
         #expect(ids.contains("max"))
+        #expect(ids.contains("smart"))
     }
 
     @Test("Profile round-trips through JSON")

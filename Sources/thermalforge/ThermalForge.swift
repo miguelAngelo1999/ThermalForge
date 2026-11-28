@@ -40,9 +40,18 @@ struct Max: ParsableCommand {
     )
 
     func run() throws {
+        // Route through daemon when not root — avoids 10s unlock busy-poll
+        if geteuid() != 0 {
+            let client = DaemonClient()
+            guard DaemonClient.isDaemonRunning else {
+                throw ValidationError("Run with sudo or install the daemon first: sudo thermalforge install")
+            }
+            try client.execute(.setMax)
+            print("Fans set to maximum (via daemon)")
+            return
+        }
         let fc = try FanControl()
         try fc.setMax()
-
         let status = try fc.status()
         for fan in status.fans {
             print("Fan \(fan.index): \(fan.actualRPM) RPM → max (\(fan.maxRPM) RPM)")
@@ -59,14 +68,22 @@ struct Auto: ParsableCommand {
     )
 
     func run() throws {
-        // Kill the menu bar app first — if it's running with a profile active,
-        // it will override the fan reset within seconds
+        // Kill the menu bar app first
         let kill = Process()
         kill.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
         kill.arguments = ["ThermalForgeApp"]
         try? kill.run()
         kill.waitUntilExit()
 
+        if geteuid() != 0 {
+            let client = DaemonClient()
+            guard DaemonClient.isDaemonRunning else {
+                throw ValidationError("Run with sudo or install the daemon first: sudo thermalforge install")
+            }
+            try client.execute(.resetAuto)
+            print("Fans reset to Apple defaults (via daemon)")
+            return
+        }
         let fc = try FanControl()
         try fc.resetAuto()
         print("Fans reset to Apple defaults")
@@ -88,18 +105,25 @@ struct SetSpeed: ParsableCommand {
     var fan: Int?
 
     func run() throws {
+        if geteuid() != 0 && fan == nil {
+            // All-fans set can go through daemon
+            let client = DaemonClient()
+            guard DaemonClient.isDaemonRunning else {
+                throw ValidationError("Run with sudo or install the daemon first: sudo thermalforge install")
+            }
+            try client.execute(.setRPM(Float(rpm)))
+            print("All fans → \(rpm) RPM (via daemon)")
+            return
+        }
         let fc = try FanControl()
         let target = Float(rpm)
-
         if let index = fan {
             try fc.setSpeed(fan: index, rpm: target)
             print("Fan \(index) → \(rpm) RPM")
         } else {
             try fc.setAllFans(rpm: target)
             let count = try fc.fanCount()
-            for i in 0..<count {
-                print("Fan \(i) → \(rpm) RPM")
-            }
+            for i in 0..<count { print("Fan \(i) → \(rpm) RPM") }
         }
     }
 }
@@ -521,15 +545,15 @@ struct Install: ParsableCommand {
             toFile: ThermalForgeDaemon.plistPath,
             atomically: true, encoding: .utf8
         )
-        // Stop old daemon if one is running
-        if ThermalForgeDaemon.isRunning {
-            let unload = Process()
-            unload.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            unload.arguments = ["bootout", "system/\(ThermalForgeDaemon.label)"]
-            try unload.run()
-            unload.waitUntilExit()
-            Thread.sleep(forTimeInterval: 0.5)
-        }
+        // Always bootout first — prevents "Bootstrap failed: 5" label-collision
+        // error on reinstall, even if isRunning returns false (daemon may be
+        // registered but unreachable on old socket path).
+        let unload = Process()
+        unload.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        unload.arguments = ["bootout", "system/\(ThermalForgeDaemon.label)"]
+        try? unload.run()
+        unload.waitUntilExit()
+        Thread.sleep(forTimeInterval: 0.5)
 
         // Start new daemon
         let load = Process()

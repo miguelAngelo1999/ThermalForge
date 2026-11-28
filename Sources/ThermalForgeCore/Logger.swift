@@ -17,13 +17,22 @@ public final class TFLogger {
     private let isoFormatter = ISO8601DateFormatter()
     private let dateFormatter: DateFormatter
 
+    private var logHandle: FileHandle?
+    private var logHandleDate: String?
+    private var metricsHandle: FileHandle?
+    private var metricsHandleDate: String?
+    private var lastCleanupDate: String?
+
     /// How many days of logs to keep. Default 7.
     public var retentionDays: Int = 7
 
-    /// Current day's log file (computed from today's date)
-    private var currentLogFile: URL {
-        let dateStr = dateFormatter.string(from: Date())
-        return logDir.appendingPathComponent("thermalforge-\(dateStr).log")
+    /// Current day's log file (must be called while holding `lock`)
+    private func logFile(for dateStr: String) -> URL {
+        logDir.appendingPathComponent("thermalforge-\(dateStr).log")
+    }
+
+    private func metricsFile(for dateStr: String) -> URL {
+        logDir.appendingPathComponent("thermalforge-metrics-\(dateStr).log")
     }
 
     private init() {
@@ -36,7 +45,10 @@ public final class TFLogger {
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
 
         // Clean old logs on startup
-        cleanExpiredLogs()
+        lock.lock()
+        lastCleanupDate = dateFormatter.string(from: Date())
+        cleanExpiredLogsLocked()
+        lock.unlock()
     }
 
     // MARK: - Log Categories
@@ -69,41 +81,88 @@ public final class TFLogger {
         write("INFO", message)
     }
 
+    /// Continuous metric sample — written to a separate metrics log for easy plotting.
+    /// Format: timestamp cpu=XX.X gpu=XX.X fan=XXXX mode=auto|manual profile=Name
+    public func metric(_ message: String) {
+        writeMetrics(message)
+    }
+
     // MARK: - Writing
+
+    private func writeMetrics(_ message: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        let timestamp = isoFormatter.string(from: now)
+        let entry = "\(timestamp) \(message)\n"
+        appendLocked(entry, date: now, isMetrics: true)
+    }
 
     private func write(_ category: String, _ message: String) {
         lock.lock()
         defer { lock.unlock() }
 
-        let timestamp = isoFormatter.string(from: Date())
+        let now = Date()
+        let timestamp = isoFormatter.string(from: now)
         let entry = "[\(timestamp)] [\(category)] \(message)\n"
-        let file = currentLogFile
+        appendLocked(entry, date: now, isMetrics: false)
+    }
 
-        if let handle = try? FileHandle(forWritingTo: file) {
-            handle.seekToEndOfFile()
-            if let data = entry.data(using: .utf8) {
-                handle.write(data)
+    /// Append a line using a cached per-day FileHandle; rotates and expires old logs on day rollover.
+    private func appendLocked(_ entry: String, date: Date, isMetrics: Bool) {
+        let today = dateFormatter.string(from: date)
+
+        if lastCleanupDate != today {
+            lastCleanupDate = today
+            cleanExpiredLogsLocked()
+        }
+
+        let targetURL = isMetrics ? metricsFile(for: today) : logFile(for: today)
+        let cachedDate = isMetrics ? metricsHandleDate : logHandleDate
+        var handle = isMetrics ? metricsHandle : logHandle
+
+        if cachedDate != today || handle == nil || !FileManager.default.fileExists(atPath: targetURL.path) {
+            try? handle?.close()
+            handle = nil
+
+            try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: targetURL.path) {
+                FileManager.default.createFile(atPath: targetURL.path, contents: nil)
             }
-            handle.closeFile()
-        } else {
-            try? entry.write(to: file, atomically: true, encoding: .utf8)
+            if let opened = try? FileHandle(forWritingTo: targetURL) {
+                opened.seekToEndOfFile()
+                handle = opened
+            }
+
+            if isMetrics {
+                metricsHandle = handle
+                metricsHandleDate = today
+            } else {
+                logHandle = handle
+                logHandleDate = today
+            }
+        }
+
+        if let handle = handle, let data = entry.data(using: .utf8) {
+            handle.write(data)
         }
     }
 
     // MARK: - Cleanup
 
-    /// Delete log files older than retentionDays
-    private func cleanExpiredLogs() {
+    /// Delete both event logs and metrics logs older than retentionDays (must hold `lock`).
+    private func cleanExpiredLogsLocked() {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: logDir, includingPropertiesForKeys: nil) else { return }
 
         let cutoff = Calendar.current.date(byAdding: .day, value: -retentionDays, to: Date()) ?? Date()
+        let prefixes = ["thermalforge-metrics-", "thermalforge-"]
 
         for file in files {
             let name = file.lastPathComponent
-            // Match thermalforge-YYYY-MM-DD.log pattern
-            guard name.hasPrefix("thermalforge-") && name.hasSuffix(".log") else { continue }
-            let dateStr = String(name.dropFirst("thermalforge-".count).dropLast(".log".count))
+            guard name.hasSuffix(".log") else { continue }
+            guard let prefix = prefixes.first(where: { name.hasPrefix($0) }) else { continue }
+            let dateStr = String(name.dropFirst(prefix.count).dropLast(".log".count))
             guard let fileDate = dateFormatter.date(from: dateStr) else { continue }
 
             if fileDate < cutoff {
@@ -122,12 +181,22 @@ public final class TFLogger {
     public func clearAll() {
         lock.lock()
         defer { lock.unlock() }
+        try? logHandle?.close()
+        logHandle = nil
+        logHandleDate = nil
+        try? metricsHandle?.close()
+        metricsHandle = nil
+        metricsHandleDate = nil
         try? FileManager.default.removeItem(at: logDir)
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
     }
 
     /// Path to today's log file
-    public var path: URL { currentLogFile }
+    public var path: URL {
+        lock.lock()
+        defer { lock.unlock() }
+        return logFile(for: dateFormatter.string(from: Date()))
+    }
 
     /// Path to log directory
     public var directory: URL { logDir }

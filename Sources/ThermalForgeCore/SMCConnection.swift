@@ -106,20 +106,43 @@ public final class SMCConnection {
 
     // MARK: - Public API
 
-    /// Read raw bytes from an SMC key
+    /// Key-info cache: maps 4-char key code → data size.
+    /// The data size for a given SMC key is firmware-static (never changes at runtime).
+    /// Caching it eliminates one IOConnectCallStructMethod round-trip per readKey() call.
+    /// Absence is NOT cached — a key that fails readKeyInfo should re-probe each time.
+    private var keySizeCache: [UInt32: UInt32] = [:]
+    private let cacheLock = NSLock()
+
+    /// Read raw bytes from an SMC key. Caches key data-size after first probe.
     public func readKey(_ key: String) -> (success: Bool, bytes: [UInt8], size: UInt32) {
         var input = SMCParamStruct()
         var output = SMCParamStruct()
+        let code = fourCharCode(key)
+        input.key = code
 
-        // Get key info (data size)
-        input.key = fourCharCode(key)
-        input.data8 = SMCCommand.readKeyInfo.rawValue
-        guard callSMC(&input, &output) == kIOReturnSuccess else {
-            return (false, [], 0)
+        cacheLock.lock()
+        let cachedSize = keySizeCache[code]
+        cacheLock.unlock()
+
+        let dataSize: UInt32
+        if let cached = cachedSize {
+            dataSize = cached
+        } else {
+            // First read: probe key info
+            input.data8 = SMCCommand.readKeyInfo.rawValue
+            guard callSMC(&input, &output) == kIOReturnSuccess else {
+                return (false, [], 0)
+            }
+            let probed = output.keyInfo.dataSize
+            guard probed > 0 else { return (false, [], 0) }
+            cacheLock.lock()
+            keySizeCache[code] = probed
+            cacheLock.unlock()
+            dataSize = probed
+            // Reset input for the actual read below
+            input = SMCParamStruct()
+            input.key = code
         }
-
-        let dataSize = output.keyInfo.dataSize
-        guard dataSize > 0 else { return (false, [], 0) }
 
         // Read value
         input.keyInfo.dataSize = dataSize

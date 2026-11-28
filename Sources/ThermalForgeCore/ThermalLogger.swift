@@ -52,6 +52,7 @@ public final class ThermalLogger {
     private var sampleCount = 0
     private var running = true
     private let isoFormatter = ISO8601DateFormatter()
+    private let processSampler = ProcessCPUSampler()
 
     public var onSample: ((String) -> Void)?
 
@@ -215,46 +216,9 @@ public final class ThermalLogger {
     }
 
     private func topProcesses(limit: Int) -> [ProcSnapshot] {
-        // Use sysctl to get process list
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
-        var size = 0
-
-        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return [] }
-
-        let count = size / MemoryLayout<kinfo_proc>.stride
-        var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
-
-        guard sysctl(&mib, 4, &procs, &size, nil, 0) == 0 else { return [] }
-
-        let actualCount = size / MemoryLayout<kinfo_proc>.stride
-
-        // Get process info — we can't easily get CPU % from sysctl alone,
-        // so we capture the process list and use a simpler approach
-        var results: [ProcSnapshot] = []
-        for i in 0..<actualCount {
-            let proc = procs[i]
-            let pid = proc.kp_proc.p_pid
-            guard pid > 0 else { continue }
-
-            let name = withUnsafePointer(to: proc.kp_proc.p_comm) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN)) {
-                    String(cString: $0)
-                }
-            }
-
-            // Skip kernel/system processes
-            guard !name.isEmpty, name != "kernel_task" else { continue }
-
-            let cpuPct = Double(proc.kp_proc.p_pctcpu) / 100.0
-            if cpuPct > 0 {
-                results.append(ProcSnapshot(pid: pid, name: name, cpuPct: cpuPct))
-            }
+        processSampler.sampleTopProcesses(limit: limit, minPercent: 0.1).map {
+            ProcSnapshot(pid: $0.pid, name: $0.name, cpuPct: $0.cpuPercent)
         }
-
-        return results
-            .sorted { $0.cpuPct > $1.cpuPct }
-            .prefix(limit)
-            .map { $0 }
     }
 
     // MARK: - Cleanup
