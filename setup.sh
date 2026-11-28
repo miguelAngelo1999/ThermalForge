@@ -32,6 +32,7 @@ sudo .build/release/thermalforge install
 # Create .app bundle in /Applications so it shows in Spotlight/Finder
 APP_DIR="/Applications/ThermalForge.app/Contents"
 sudo mkdir -p "$APP_DIR/MacOS" "$APP_DIR/Resources"
+sudo rm -f "$APP_DIR/MacOS/ThermalForgeApp"
 sudo cp .build/release/ThermalForgeApp "$APP_DIR/MacOS/ThermalForgeApp"
 sudo cp ThermalForge.icns "$APP_DIR/Resources/AppIcon.icns"
 # Clear quarantine attributes recursively (xattr on macOS has no -r flag)
