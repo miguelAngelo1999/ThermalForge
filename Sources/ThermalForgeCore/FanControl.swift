@@ -365,57 +365,29 @@ public final class FanControl {
             ))
         }
 
-        // Probe temperature keys across all known Apple Silicon generations.
-        // Keys that don't exist on a given machine are skipped automatically.
-        // Labels use the raw SMC key name — no assumptions about what a key
-        // means on hardware we haven't verified.
+        // Probe all T-prefix SMC keys that actually exist on this hardware.
+        // Dynamic enumeration via the key index guarantees no sensor is missed on
+        // any Apple Silicon generation — no hardcoded list to maintain.
         var temps: [String: Float] = [:]
 
-        // All known CPU/GPU/memory/misc thermal keys (flt type, 4 bytes)
-        let fltKeys: [String] = [
-            // CPU — aggregate (M5 Max verified)
-            "TCDX", "TCHP", "TCMb",
-            // CPU — per-core (Tp prefix, present across M1-M5 with varying mappings)
-            "Tp01", "Tp02", "Tp03", "Tp04", "Tp05", "Tp06", "Tp07", "Tp08",
-            "Tp09", "Tp0A", "Tp0B", "Tp0C", "Tp0D", "Tp0F", "Tp0G", "Tp0H",
-            "Tp0J", "Tp0L", "Tp0P", "Tp0S", "Tp0T", "Tp0W", "Tp0X", "Tp0b",
-            // GPU (flt type — M1 through M4)
-            "Tg05", "Tg0D", "Tg0L", "Tg0T", "Tg0f", "Tg0j",
-            // Memory
-            "Tm02", "Tm06", "Tm08", "Tm09",
-            "TRDX", "TMVR",
-            // Power delivery
-            "TPDX",
-            // SSD
-            "TH0x", "TH0A", "TH0B",
-            // Ambient
-            "TAOL", "TA0P",
-            // Proximity
-            "TS0P",
-            // Battery
-            "TB0T",
-        ]
+        let totalKeys = smc.getKeyCount()
+        for i: UInt32 in 0..<totalKeys {
+            guard let keyName = smc.getKeyAtIndex(i), keyName.hasPrefix("T") else { continue }
+            let result = smc.readKey(keyName)
+            guard result.success else { continue }
 
-        for key in fltKeys {
-            let result = smc.readKey(key)
-            if result.success && result.size == 4 {
-                let temp = smcBytesToFloat(result.bytes, size: result.size)
-                if temp > 0 && temp < 150 {
-                    temps[key] = (temp * 10).rounded() / 10
-                }
+            let temp: Float
+            if result.size == 4 {
+                temp = smcBytesToFloat(result.bytes, size: result.size)
+            } else if result.size == 8 {
+                // ioft 16.16 fixed-point — used for GPU temps on M5+
+                temp = ioftBytesToFloat(result.bytes)
+            } else {
+                continue
             }
-        }
 
-        // ioft type (16.16 fixed-point, 8 bytes) — GPU temps on M5 Max
-        let ioftKeys = ["TG0B", "TG0H", "TG0V"]
-
-        for key in ioftKeys {
-            let result = smc.readKey(key)
-            if result.success && result.size == 8 {
-                let temp = ioftBytesToFloat(result.bytes)
-                if temp > 0 && temp < 150 {
-                    temps[key] = (temp * 10).rounded() / 10
-                }
+            if temp > 0 && temp < 150 {
+                temps[keyName] = (temp * 10).rounded() / 10
             }
         }
 
