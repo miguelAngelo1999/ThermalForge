@@ -39,7 +39,12 @@ struct ThermalForgeApp: App {
             MenuBarView()
                 .environmentObject(appState)
         } label: {
-            MenuBarLabel(state: appState.monitorState, maxTemp: appState.maxTemp, fahrenheit: appState.useFahrenheit)
+            MenuBarLabel(
+                state: appState.monitorState,
+                tempC: appState.maxTemp.map { Int($0.rounded()) },
+                fahrenheit: appState.useFahrenheit
+            )
+            .equatable()
         }
         .menuBarExtraStyle(.window)
     }
@@ -47,51 +52,39 @@ struct ThermalForgeApp: App {
 
 // MARK: - Menu Bar Label
 
-struct MenuBarLabel: View {
+struct MenuBarLabel: View, Equatable {
     let state: MonitorState
-    let maxTemp: Float?
+    let tempC: Int?
     var fahrenheit: Bool = false
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 3) {
-            Group {
-                switch state {
-                case .safetyOverride:
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .symbolRenderingMode(.palette)
-                        .foregroundStyle(.white, .red)
-                case .active:
-                    if #available(macOS 15, *) {
-                        Image(systemName: "fan.fill")
-                            .symbolRenderingMode(.hierarchical)
-                            .symbolEffect(.rotate, options: .repeating.speed(fanSpinSpeed),
-                                          isActive: !reduceMotion)
-                    } else {
-                        Image(systemName: "fan.fill")
-                            .symbolRenderingMode(.hierarchical)
-                    }
-                case .idle:
-                    Image(systemName: "fan")
-                        .symbolRenderingMode(.hierarchical)
-                }
+            // Static icon only — continuous .symbolEffect(.rotate) inside MenuBarExtra
+            // thrashes macOS MenuBarAgent restricted layer hosts at 60-100Hz (~37% CPU)
+            // and can trigger QuartzCore WindowServer crashes.
+            switch state {
+            case .safetyOverride:
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, .red)
+            case .active:
+                Image(systemName: "fan.fill")
+                    .symbolRenderingMode(.hierarchical)
+            case .idle:
+                Image(systemName: "fan")
+                    .symbolRenderingMode(.hierarchical)
             }
-            if let tempC = maxTemp {
-                let display = fahrenheit ? tempC * 9 / 5 + 32 : tempC
-                Text("\(Int(display))°")
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(labelTempColor(tempC))
+            if let c = tempC {
+                let display = fahrenheit ? Int((Double(c) * 9.0 / 5.0 + 32.0).rounded()) : c
+                Text("\(display)°")
+                    .font(.system(.caption, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(labelTempColor(c))
+                    .frame(minWidth: 26, alignment: .trailing)
             }
         }
     }
 
-    private var fanSpinSpeed: Double {
-        guard let temp = maxTemp else { return 1.0 }
-        return temp > 80 ? 2.5 : temp > 65 ? 1.5 : 1.0
-    }
-
-    private func labelTempColor(_ temp: Float) -> Color {
+    private func labelTempColor(_ temp: Int) -> Color {
         if temp >= 90 { return .red }
         if temp >= 75 { return .orange }
         return .primary
